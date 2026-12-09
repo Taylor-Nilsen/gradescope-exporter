@@ -222,10 +222,10 @@ const ex = {
 
 ex.Announcements = ex.Discussions;
 
-async function cvRun() {
-  const picked = [...cvCourses.values()].filter(isPicked);
+async function cvRun(job) {
+  const picked = job.sel.map(x => x.c);
   await Promise.all(picked.map(load));
-  const jobs = picked.flatMap(c => c.subs.filter(s => c.picked.has(s.path)).map(s => ({ c, s })));
+  const jobs = jobsOf(job.sel);
   if (!jobs.length) throw new Error('Nothing selected');
   log(`${jobs.length} item(s) across ${picked.length} course(s)`);
   const files = [];
