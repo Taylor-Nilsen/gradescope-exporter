@@ -224,7 +224,7 @@ ex.Announcements = ex.Discussions;
 
 async function cvRun() {
   const picked = [...cvCourses.values()].filter(isPicked);
-  const [user] = await Promise.all([cjson('/api/v1/users/self').then(u => u.name).catch(() => ''), ...picked.map(load)]);
+  await Promise.all(picked.map(load));
   const jobs = picked.flatMap(c => c.subs.filter(s => c.picked.has(s.path)).map(s => ({ c, s })));
   if (!jobs.length) throw new Error('Nothing selected');
   log(`${jobs.length} item(s) across ${picked.length} course(s)`);
@@ -241,7 +241,7 @@ async function cvRun() {
   }));
   if (!files.length) throw new Error('Nothing downloaded');
   progress(0, 0, 'Zipping…');
-  const top = ['canvas_export', slug(user), stamp(new Date())].filter(Boolean).join('_');
+  const top = 'canvas_export_' + stamp(new Date());
   const enc = new TextEncoder(), seen = new Set();
   const named = files.map(([n, d]) => {
     let name = `${top}/${n}`;

@@ -16,7 +16,7 @@ Graded copies only exist for graded assignments; ungraded ones are skipped with 
 ## Canvas
 1. Open the extension from a Canvas page, or switch to the **Canvas** tab and enter your school's Canvas address (like `canvas.ucsd.edu`), then **Connect**. The browser asks for access to that site once; it's remembered after that
 2. Tick courses, or expand one to pick items. Items are grouped by category (Syllabus, Modules, Assignments, Quizzes, Pages, Discussions, Announcements, Files) and each category has its own select all
-3. **Export to ZIP** → `canvas_export_<your name>_<date>_<time>.zip`, one folder per course, one folder per category inside it
+3. **Export to ZIP** → `canvas_export_2026-11-05_16-42-07.zip`, one folder per course, one folder per category inside it
 
 How items are saved:
 - An item with nothing attached is a single `.html` file (`assignments/mae_174_mosleh_f16_hw_1.html`)
