@@ -143,10 +143,11 @@ function render() {
   $('go').textContent = n ? `Export ${[...courses.values()].filter(c => isPicked(c)).length} course(s) to ZIP` : 'Select something to export';
 }
 
-const busy = on => { $('go').hidden = on; $('bar').hidden = $('pct').hidden = !on; };
+const busy = on => { $('bar').hidden = $('pct').hidden = !on; };
+let queued = 0, last = '';
 const progress = (done, total, text) => {
   if (total) { $('bar').max = total; $('bar').value = done; } else $('bar').removeAttribute('value');
-  $('pct').textContent = text ?? `${done} / ${total}`;
+  $('pct').textContent = (last = text ?? `${done} / ${total}`) + (queued ? ` · ${queued} queued` : '');
 };
 
 $('all').onchange = () => {
@@ -179,17 +180,27 @@ function editable(span, kind, key, orig, list) {
   };
 }
 
-$('go').onclick = async () => {
-  $('log').textContent = ''; busy(true); progress(0, 0, 'Loading…');
-  try { await (mode === 'cv' ? cvRun : run)(); } catch (e) { log('ERROR: ' + e.message); }
-  busy(false); render();
+// Each click snapshots what's ticked and queues it; exports run one at a time.
+// ponytail: strictly serial, so a queued export waits even if it's for the other site
+let queue = Promise.resolve(), runs = 0;
+const jobsOf = sel => sel.flatMap(({ c, all, paths }) => c.subs.filter(s => all || paths.has(s.path)).map(s => ({ c, s })));
+$('go').onclick = () => {
+  const job = { n: ++runs, cv: mode === 'cv', orig: $('orig').checked, graded: $('graded').checked,
+    sel: [...courses.values()].filter(isPicked).map(c => ({ c, all: c.all, paths: new Set(c.picked) })) };
+  queued++; busy(true); progress(0, 0, last || 'Loading…');
+  queue = queue.then(async () => {
+    queued--; log(`── Export ${job.n} (${job.cv ? 'Canvas' : 'Gradescope'}) ──`); progress(0, 0, 'Loading…');
+    try { await (job.cv ? cvRun : run)(job); } catch (e) { log('ERROR: ' + e.message); }
+    if (!queued) busy(false);
+    render();
+  });
 };
 
-async function run() {
-  const wantOrig = $('orig').checked, wantGraded = $('graded').checked;
-  const picked = [...courses.values()].filter(c => isPicked(c));
+async function run(job) {
+  const wantOrig = job.orig, wantGraded = job.graded;
+  const picked = job.sel.map(x => x.c);
   const [user] = await Promise.all([userName(), ...picked.map(load)]);
-  const jobs = picked.flatMap(c => c.subs.filter(s => c.picked.has(s.path)).map(s => ({ c, s })));
+  const jobs = jobsOf(job.sel);
   if (!jobs.length) throw new Error('Nothing selected');
   log(`${jobs.length} submission(s) across ${picked.length} course(s)`);
 

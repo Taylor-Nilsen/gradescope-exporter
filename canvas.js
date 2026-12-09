@@ -72,44 +72,95 @@ function place(dir, base, { html, files = [], links = [] }, folder) {
   return all.length === 1 && !folder ? [[j(dir, all[0][0]), all[0][1]]] : all.map(([n, d]) => [j(dir, base, n), d]);
 }
 
-async function cvFile(c, id) {
-  const f = await cjson(`/api/v1/courses/${c.cid}/files/${id}`).catch(() => cjson(`/api/v1/files/${id}`));
-  if (!f.url) throw new Error('locked');
-  return [clean(f.display_name), await bytes(f.url)];
+// Files the API won't describe (like quiz uploads) still download from /files/:id/download with the session cookie.
+async function cvFile(c, id, name) {
+  const f = await cjson(`/api/v1/courses/${c.cid}/files/${id}`).catch(() => cjson(`/api/v1/files/${id}`)).catch(() => null);
+  if (f?.url) return [clean(f.display_name), await bytes(f.url)];
+  const r = await cget(`/files/${id}/download?download_frd=1`, '*/*');
+  const cd = decodeURIComponent(r.headers.get('content-disposition')?.match(/filename\*?=(?:UTF-8'')?"?([^";]+)/i)?.[1] || '');
+  return [clean(cd || name || 'file_' + id), new Uint8Array(await r.arrayBuffer())];
 }
 
-// Wrap Canvas HTML as a page; download linked/embedded Canvas files next to it, collect other links.
-async function page(c, title, meta, body) {
+const esc = s => String(s ?? '').replace(/[&<>"]/g, ch => `&#${ch.charCodeAt(0)};`);
+const b64 = u => { let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); };
+const MIME = { pdf: 'application/pdf', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', txt: 'text/plain' };
+// Turns every [data-f] element into a working link/viewer for the embedded file it names.
+const LOADER = `<script>{const m=new Map;for(const e of document.querySelectorAll('[data-f]')){const s=document.getElementById('b'+e.dataset.f);let u=m.get(s);if(!u){const b=atob(s.textContent),a=new Uint8Array(b.length);for(let i=0;i<b.length;i++)a[i]=b.charCodeAt(i);m.set(s,u=URL.createObjectURL(new Blob([a],{type:s.dataset.type})))}if(e.tagName==='A'){e.href=u;e.download=s.dataset.name}else e.src=u}}</script>`;
+const CSS = '<style>body{font:15px/1.5 system-ui,sans-serif;max-width:1000px;margin:24px auto;padding:0 16px}table{border-collapse:collapse;width:100%}td,th{border:1px solid #ccc;padding:6px 8px;text-align:left;vertical-align:top}iframe{width:100%;height:90vh;border:1px solid #ccc}img{max-width:100%}.pre{white-space:pre-wrap}</style>';
+
+// Wrap Canvas HTML as a page. Linked/embedded Canvas files and `attach` ([[relpath, bytes]]) are saved next to it
+// and also embedded in the HTML itself (viewer + download link), other links collected.
+async function page(c, title, meta, body, { extra = '', attach = [] } = {}) {
   const doc = parse(body || '');
-  const out = { files: [], links: [] }, got = new Map();
+  const out = { files: [], links: [] }, got = new Map(), emb = [];
+  const embed = f => (out.files.push(f), emb.push(f) - 1);
   await Promise.all([...doc.querySelectorAll('[href],[src]')].map(async el => {
     const attr = el.hasAttribute('href') ? 'href' : 'src';
     let u; try { u = new URL(el.getAttribute(attr), CV); } catch { return; }
     el.setAttribute(attr, u.href);
     const id = u.origin === CV && u.pathname.match(/\/files\/(\d+)/)?.[1];
     if (id) {
-      if (!got.has(id)) got.set(id, cvFile(c, id).then(f => (out.files.push(f), f[0])).catch(e => { log(`✗ file ${id} in ${title}: ${e.message}`); out.links.push(u.href); }));
-      const name = await got.get(id);
-      if (name) el.setAttribute(attr, encodeURIComponent(name));
+      if (!got.has(id)) got.set(id, cvFile(c, id, el.textContent.trim()).then(([n, d]) => embed([(el.closest('.file-upload-question-holder') ? 'submission/' : '') + n, d])).catch(e => { log(`✗ file ${id} in ${title}: ${e.message}`); out.links.push(u.href); }));
+      const i = await got.get(id);
+      if (i == null) return;
+      if (el.tagName === 'A') el.setAttribute('href', '#f' + i);
+      else { el.removeAttribute(attr); el.dataset.f = i; }
     } else if (el.tagName === 'A' && /^https?:$/.test(u.protocol) && !u.href.endsWith('#')) out.links.push(u.href);
   }));
-  const esc = s => String(s).replace(/[&<>"]/g, ch => `&#${ch.charCodeAt(0)};`);
-  out.html = `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title><h1>${esc(title)}</h1>` +
-    (meta.length ? `<p>${meta.map(esc).join(' · ')}</p>` : '') + doc.body.innerHTML;
+  attach.forEach(embed);
+  const files = emb.map(([name, data], i) => {
+    const type = MIME[name.split('.').pop().toLowerCase()] || 'application/octet-stream';
+    const view = type === 'application/pdf' ? `<iframe data-f="${i}" title="${esc(name)}"></iframe>` : type.startsWith('image/') ? `<img data-f="${i}" alt="${esc(name)}">` : '';
+    return `<section id="f${i}"><h3>${esc(name)}</h3><p><a data-f="${i}">Download</a></p>${view}</section>` +
+      `<script type="text/plain" id="b${i}" data-name="${esc(name.split('/').pop())}" data-type="${type}">${b64(data)}</script>`;
+  }).join('');
+  out.html = `<!doctype html><meta charset="utf-8"><title>${esc(title)}</title>${CSS}<h1>${esc(title)}</h1>` +
+    (meta.length ? `<p>${meta.map(esc).join(' · ')}</p>` : '') + doc.body.innerHTML + extra +
+    (files ? `<h2>Files</h2>${files}${LOADER}` : '');
   return out;
 }
 
+// Download Canvas attachments ([{display_name, url}]) as [[dir/name, bytes]]; failures go to links.
+async function grab(dir, list, links) {
+  return (await Promise.all((list || []).map(a => bytes(a.url).then(d => [dir + clean(a.display_name), d])
+    .catch(e => { log(`✗ ${a.display_name}: ${e.message}`); links.push(a.url); })))).filter(Boolean);
+}
+
+// Score, rubric and comments, like the assignment page shows them.
+function grading(x, s) {
+  if (!s) return '';
+  const pts = x.points_possible ?? '';
+  const info = [
+    s.submitted_at && 'Submitted ' + when(s.submitted_at), s.attempt && 'Attempt ' + s.attempt, s.late && 'Late', s.missing && 'Missing',
+    s.score != null && `Score ${s.score}/${pts}` + (s.grade && s.grade != s.score ? ` (${s.grade})` : ''), s.excused && 'Excused',
+  ].filter(Boolean);
+  let h = info.length ? `<h2>Submission</h2><p>${info.map(esc).join(' · ')}</p>` : '';
+  if (s.body && !x.quiz_id) h += `<h3>Text entry</h3>${s.body}`;
+  if (x.rubric?.length) {
+    const ra = s.rubric_assessment || {};
+    h += `<h2>Rubric${x.rubric_settings?.title ? ': ' + esc(x.rubric_settings.title) : ''}</h2><table><tr><th>Criteria</th><th>Rating</th><th>Comments</th><th>Points</th></tr>` +
+      x.rubric.map(r => {
+        const a = ra[r.id] || {}, rating = r.ratings?.find(t => t.id === a.rating_id);
+        return `<tr><td>${esc(r.description)}${r.long_description ? `<br><small>${esc(r.long_description)}</small>` : ''}</td>` +
+          `<td>${esc(rating?.description)}</td><td class="pre">${esc(a.comments)}</td><td>${esc(a.points ?? '–')} / ${esc(r.points)}</td></tr>`;
+      }).join('') + '</table>';
+  }
+  if (s.submission_comments?.length) h += '<h2>Comments</h2>' + s.submission_comments.map(m =>
+    `<p><b>${esc(m.author_name)}</b> ${esc(when(m.created_at))}</p><p class="pre">${esc(m.comment)}</p>`).join('');
+  return h;
+}
+
 // Classic quiz results (questions, embedded problem files, your uploads) only exist as HTML pages, one per attempt.
+// The quiz page loads its attempt list with JS, so the attempt count comes from the API.
 async function quizResults(c, qid) {
   const b = `/courses/${c.cid}/quizzes/${qid}`;
-  const main = await chtml(b).catch(() => null);
-  if (!main) return '';
-  const versions = [...new Set([...main.querySelectorAll('a[href*="history?version="]')].map(a => a.href.match(/version=(\d+)/)[1]))].sort((x, y) => x - y);
-  const parts = await Promise.all(versions.map(async v => {
-    const d = versions.length === 1 ? main : await chtml(`${b}/history?version=${v}`).catch(() => main);
-    const sub = d.querySelector('.quiz-submission') || d.querySelector('#questions')?.parentElement;
+  const qs = (await cjson(`/api/v1${b}/submissions`).catch(() => null))?.quiz_submissions || [];
+  const n = Math.max(0, ...qs.map(q => q.attempt || 0));
+  const parts = await Promise.all(Array.from({ length: n }, async (_, i) => {
+    const v = i + 1, d = await chtml(`${b}/history?version=${v}`).catch(e => { log(`✗ quiz attempt ${v}: ${e.message}`); return null; });
+    const sub = d && (d.querySelector('.quiz-submission') || d.querySelector('#questions')?.parentElement);
     if (!sub) return '';
-    sub.querySelectorAll('script, .move, .links, .original_question_text, .screenreader-only, [style*="display: none"], [style*="display:none"]').forEach(e => e.remove());
+    sub.querySelectorAll('script, .move, .links, .al-trigger, .al-options, .original_question_text, .screenreader-only, [style*="display: none"], [style*="display:none"]').forEach(e => e.remove());
     return `<h2>Attempt ${v}</h2>` + sub.innerHTML;
   }));
   return parts.join('');
@@ -123,16 +174,20 @@ const ex = {
     return page(c, p.title, [], p.body);
   },
   async Quizzes(c, x) {
-    return page(c, x.title, [x.due_at && 'Due ' + when(x.due_at), x.points_possible != null && x.points_possible + ' pts', x.html_url].filter(Boolean), (x.description || '') + await quizResults(c, x.id));
+    return page(c, x.title, [x.due_at && 'Due ' + when(x.due_at), x.points_possible != null && x.points_possible + ' pts', x.question_count && x.question_count + ' questions',
+      (x.unlock_at || x.lock_at) && `Available ${when(x.unlock_at) || '…'} until ${when(x.lock_at) || '…'}`, x.time_limit && x.time_limit + ' min time limit',
+      x.allowed_attempts > 0 ? x.allowed_attempts + ' attempt(s) allowed' : x.allowed_attempts === -1 && 'Unlimited attempts', x.html_url].filter(Boolean),
+      (x.description ? '<h2>Instructions</h2>' + x.description : '') + await quizResults(c, x.id));
   },
   async Assignments(c, x) {
-    const out = await page(c, x.name, [x.due_at && 'Due ' + when(x.due_at), x.points_possible != null && x.points_possible + ' pts', x.html_url].filter(Boolean),
-      (x.description || '') + (x.quiz_id ? await quizResults(c, x.quiz_id) : ''));
-    const s = await cjson(`/api/v1/courses/${c.cid}/assignments/${x.id}/submissions/self`).catch(() => null);
-    for (const a of s?.attachments || []) {
-      try { out.files.push(['submission/' + clean(a.display_name), await bytes(a.url)]); }
-      catch (e) { log(`✗ submission file ${a.display_name}: ${e.message}`); out.links.push(a.url); }
-    }
+    const s = await cjson(`/api/v1/courses/${c.cid}/assignments/${x.id}/submissions/self?include[]=rubric_assessment&include[]=submission_comments`).catch(() => null);
+    const links = [], attach = [...await grab('submission/', s?.attachments, links),
+      ...(await Promise.all((s?.submission_comments || []).map(m => grab('feedback/', m.attachments, links)))).flat()];
+    const out = await page(c, x.name, [x.due_at && 'Due ' + when(x.due_at), x.points_possible != null && x.points_possible + ' pts',
+      (x.unlock_at || x.lock_at) && `Available ${when(x.unlock_at) || '…'} until ${when(x.lock_at) || '…'}`,
+      x.allowed_attempts > 0 && x.allowed_attempts + ' attempt(s) allowed', x.html_url].filter(Boolean),
+      (x.description || '') + (x.quiz_id ? await quizResults(c, x.quiz_id) : ''), { extra: grading(x, s), attach });
+    out.links.push(...links);
     if (s?.body && !x.quiz_id) out.files.push(['submission/submission.html', `<!doctype html><meta charset="utf-8">${s.body}`]);
     if (s?.url) out.links.push(s.url);
     return out;
@@ -141,12 +196,10 @@ const ex = {
     const v = await cjson(`/api/v1/courses/${c.cid}/discussion_topics/${x.id}/view`).catch(() => null);
     const who = new Map((v?.participants || []).map(p => [p.id, p.display_name]));
     const thread = es => es.map(e => `<div style="margin:12px 0 0 20px"><b>${who.get(e.user_id) || ''}</b> ${when(e.created_at)}${e.deleted ? ' (deleted)' : e.message || ''}${thread(e.replies || [])}</div>`).join('');
+    const links = [], attach = await grab('', x.attachments, links);
     const out = await page(c, x.title, [x.author?.display_name, when(x.posted_at), x.html_url].filter(Boolean),
-      (x.message || '') + (v?.view?.length ? '<h2>Replies</h2>' + thread(v.view) : ''));
-    for (const a of x.attachments || []) {
-      try { out.files.push([clean(a.display_name), await bytes(a.url)]); }
-      catch (e) { log(`✗ attachment ${a.display_name}: ${e.message}`); out.links.push(a.url); }
-    }
+      (x.message || '') + (v?.view?.length ? '<h2>Replies</h2>' + thread(v.view) : ''), { attach });
+    out.links.push(...links);
     return out;
   },
   async Files(c, x) {
@@ -175,10 +228,10 @@ const ex = {
 
 ex.Announcements = ex.Discussions;
 
-async function cvRun() {
-  const picked = [...cvCourses.values()].filter(isPicked);
-  const [user] = await Promise.all([cjson('/api/v1/users/self').then(u => u.name).catch(() => ''), ...picked.map(load)]);
-  const jobs = picked.flatMap(c => c.subs.filter(s => c.picked.has(s.path)).map(s => ({ c, s })));
+async function cvRun(job) {
+  const picked = job.sel.map(x => x.c);
+  await Promise.all(picked.map(load));
+  const jobs = jobsOf(job.sel);
   if (!jobs.length) throw new Error('Nothing selected');
   log(`${jobs.length} item(s) across ${picked.length} course(s)`);
   const files = [];
@@ -194,7 +247,7 @@ async function cvRun() {
   }));
   if (!files.length) throw new Error('Nothing downloaded');
   progress(0, 0, 'Zipping…');
-  const top = ['canvas_export', slug(user), stamp(new Date())].filter(Boolean).join('_');
+  const top = 'canvas_export_' + stamp(new Date());
   const enc = new TextEncoder(), seen = new Set();
   const named = files.map(([n, d]) => {
     let name = `${top}/${n}`;
