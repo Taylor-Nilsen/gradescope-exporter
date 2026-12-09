@@ -25,7 +25,7 @@ How items are saved:
 - An item with linked or embedded Canvas files, attachments, or your submission gets its own folder named after the item, with the `.html`, every linked file, your submitted files under `submission/`, and any outside links in `links.txt`
 - The `.html` also has every one of those files embedded in it (PDFs and images show inline, everything gets a download link), so it works on its own without the folder
 - Assignments include due/available dates, your submission time, attempt, score, the rubric with points and grader comments, submission comments, and any feedback files (under `feedback/`)
-- Quizzes include every attempt: the questions, any files embedded in them, your uploaded answers, and your score
+- Quizzes include the details (points, questions, time limit, attempts), the instructions, and every attempt: the questions, any files attached to them, your uploaded answers (under `submission/`), and your score
 - Modules are a folder each, items numbered in module order; link and external tool items are `.txt` files holding the URL
 - Course files keep their Canvas folder structure under `files/`
 - Anything that fails to download (locked, no access) is logged and its URL goes in `links.txt` instead

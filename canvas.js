@@ -72,10 +72,13 @@ function place(dir, base, { html, files = [], links = [] }, folder) {
   return all.length === 1 && !folder ? [[j(dir, all[0][0]), all[0][1]]] : all.map(([n, d]) => [j(dir, base, n), d]);
 }
 
-async function cvFile(c, id) {
-  const f = await cjson(`/api/v1/courses/${c.cid}/files/${id}`).catch(() => cjson(`/api/v1/files/${id}`));
-  if (!f.url) throw new Error('locked');
-  return [clean(f.display_name), await bytes(f.url)];
+// Files the API won't describe (like quiz uploads) still download from /files/:id/download with the session cookie.
+async function cvFile(c, id, name) {
+  const f = await cjson(`/api/v1/courses/${c.cid}/files/${id}`).catch(() => cjson(`/api/v1/files/${id}`)).catch(() => null);
+  if (f?.url) return [clean(f.display_name), await bytes(f.url)];
+  const r = await cget(`/files/${id}/download?download_frd=1`, '*/*');
+  const cd = decodeURIComponent(r.headers.get('content-disposition')?.match(/filename\*?=(?:UTF-8'')?"?([^";]+)/i)?.[1] || '');
+  return [clean(cd || name || 'file_' + id), new Uint8Array(await r.arrayBuffer())];
 }
 
 const esc = s => String(s ?? '').replace(/[&<>"]/g, ch => `&#${ch.charCodeAt(0)};`);
@@ -97,7 +100,7 @@ async function page(c, title, meta, body, { extra = '', attach = [] } = {}) {
     el.setAttribute(attr, u.href);
     const id = u.origin === CV && u.pathname.match(/\/files\/(\d+)/)?.[1];
     if (id) {
-      if (!got.has(id)) got.set(id, cvFile(c, id).then(embed).catch(e => { log(`✗ file ${id} in ${title}: ${e.message}`); out.links.push(u.href); }));
+      if (!got.has(id)) got.set(id, cvFile(c, id, el.textContent.trim()).then(([n, d]) => embed([(el.closest('.file-upload-question-holder') ? 'submission/' : '') + n, d])).catch(e => { log(`✗ file ${id} in ${title}: ${e.message}`); out.links.push(u.href); }));
       const i = await got.get(id);
       if (i == null) return;
       if (el.tagName === 'A') el.setAttribute('href', '#f' + i);
@@ -148,16 +151,16 @@ function grading(x, s) {
 }
 
 // Classic quiz results (questions, embedded problem files, your uploads) only exist as HTML pages, one per attempt.
+// The quiz page loads its attempt list with JS, so the attempt count comes from the API.
 async function quizResults(c, qid) {
   const b = `/courses/${c.cid}/quizzes/${qid}`;
-  const main = await chtml(b).catch(() => null);
-  if (!main) return '';
-  const versions = [...new Set([...main.querySelectorAll('a[href*="history?version="]')].map(a => a.href.match(/version=(\d+)/)[1]))].sort((x, y) => x - y);
-  const parts = await Promise.all(versions.map(async v => {
-    const d = versions.length === 1 ? main : await chtml(`${b}/history?version=${v}`).catch(() => main);
-    const sub = d.querySelector('.quiz-submission') || d.querySelector('#questions')?.parentElement;
+  const qs = (await cjson(`/api/v1${b}/submissions`).catch(() => null))?.quiz_submissions || [];
+  const n = Math.max(0, ...qs.map(q => q.attempt || 0));
+  const parts = await Promise.all(Array.from({ length: n }, async (_, i) => {
+    const v = i + 1, d = await chtml(`${b}/history?version=${v}`).catch(e => { log(`✗ quiz attempt ${v}: ${e.message}`); return null; });
+    const sub = d && (d.querySelector('.quiz-submission') || d.querySelector('#questions')?.parentElement);
     if (!sub) return '';
-    sub.querySelectorAll('script, .move, .links, .original_question_text, .screenreader-only, [style*="display: none"], [style*="display:none"]').forEach(e => e.remove());
+    sub.querySelectorAll('script, .move, .links, .al-trigger, .al-options, .original_question_text, .screenreader-only, [style*="display: none"], [style*="display:none"]').forEach(e => e.remove());
     return `<h2>Attempt ${v}</h2>` + sub.innerHTML;
   }));
   return parts.join('');
@@ -171,7 +174,10 @@ const ex = {
     return page(c, p.title, [], p.body);
   },
   async Quizzes(c, x) {
-    return page(c, x.title, [x.due_at && 'Due ' + when(x.due_at), x.points_possible != null && x.points_possible + ' pts', x.html_url].filter(Boolean), (x.description || '') + await quizResults(c, x.id));
+    return page(c, x.title, [x.due_at && 'Due ' + when(x.due_at), x.points_possible != null && x.points_possible + ' pts', x.question_count && x.question_count + ' questions',
+      (x.unlock_at || x.lock_at) && `Available ${when(x.unlock_at) || '…'} until ${when(x.lock_at) || '…'}`, x.time_limit && x.time_limit + ' min time limit',
+      x.allowed_attempts > 0 ? x.allowed_attempts + ' attempt(s) allowed' : x.allowed_attempts === -1 && 'Unlimited attempts', x.html_url].filter(Boolean),
+      (x.description ? '<h2>Instructions</h2>' + x.description : '') + await quizResults(c, x.id));
   },
   async Assignments(c, x) {
     const s = await cjson(`/api/v1/courses/${c.cid}/assignments/${x.id}/submissions/self?include[]=rubric_assessment&include[]=submission_comments`).catch(() => null);
